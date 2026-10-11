@@ -102,8 +102,6 @@ async function deleteSelectedSales(){const ids=[...selectedSaleIds];if(!ids.leng
 async function exportExcel(){const from=$('#history-from').value,to=$('#history-to').value;if(!from||!to){notify('เลือกช่วงวันที่ก่อนส่งออก',true);return}try{const response=await fetch(`/api/export?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);if(!response.ok){const d=await response.json();throw new Error(d.error||'ส่งออกรายงานไม่สำเร็จ')}const blob=await response.blob();const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`sales_${from}_${to}.xlsx`;document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);notify('ดาวน์โหลดรายงาน Excel แล้ว')}catch(e){notify(e.message,true)}}
 async function openExcelFolder(){try{const result=await api('/api/open-exports',{method:'POST'});notify(`เปิดโฟลเดอร์ Excel แล้ว · ${result.path}`)}catch(e){notify(e.message,true)}}
 document.addEventListener('keydown',e=>{if(e.key==='F1'){e.preventDefault();navigate('pos')}if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(!$('#page-pos').classList.contains('active'))navigate('pos');$('#product-search').focus()}});
-function selectSettingsTab(tab){$$('.settings-tab').forEach(b=>b.classList.toggle('active',b.dataset.settingsTab===tab));$$('.settings-panel').forEach(p=>p.classList.toggle('active',p.id===`settings-${tab}`))}
-$$('.settings-tab').forEach(b=>b.addEventListener('click',()=>selectSettingsTab(b.dataset.settingsTab)));
 const appThemes={lavender:{bg:'#f7f8fa',accent:'#6f63dc',dark:'#5e51ca',soft:'#f1efff',border:'#e3dfff'},ocean:{bg:'#f1f6fa',accent:'#4b86bf',dark:'#376fa7',soft:'#eaf3fb',border:'#d9e8f6'},mint:{bg:'#f1f7f4',accent:'#369c7d',dark:'#287f65',soft:'#e7f4ee',border:'#d3ebdf'},warm:{bg:'#faf6f0',accent:'#c98438',dark:'#a86824',soft:'#fff2df',border:'#f4e3c5'}};
 let appearanceSettings={mode:'light',color_theme:'lavender',font_size:16};
 let savedAppearanceSettings={...appearanceSettings};
@@ -120,9 +118,6 @@ async function saveAndContinueSettingsNavigation(){const button=$('#save-and-con
 $$('.theme-choice').forEach(b=>b.addEventListener('click',()=>{appearanceSettings.mode=b.dataset.themeChoice;markAppearanceDirty()}));
 $$('.app-theme-choice').forEach(b=>b.addEventListener('click',()=>{appearanceSettings.color_theme=b.dataset.appThemeChoice;markAppearanceDirty()}));
 $('#font-size-slider').addEventListener('input',e=>{appearanceSettings.font_size=Number(e.target.value);markAppearanceDirty()});
-function openResetConfirm(){$('#reset-confirm-modal').classList.add('open')}
-function closeResetConfirm(){$('#reset-confirm-modal').classList.remove('open')}
-async function confirmResetSales(){const button=$('#confirm-reset-button');button.disabled=true;try{await api('/api/sales/reset',{method:'POST',body:JSON.stringify({confirm:true})});closeResetConfirm();notify('รีเซตประวัติและยอดขายทั้งหมดแล้ว');await loadDashboard();if($('#page-history').classList.contains('active'))await loadHistory()}catch(e){notify(e.message,true)}finally{button.disabled=false}}
 loadAppearanceSettings();
 loadCatalogLists();
 setHistoryDates();renderCart();loadDashboard();

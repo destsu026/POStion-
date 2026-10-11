@@ -508,18 +508,6 @@ def bulk_delete_sales():
     return jsonify({"ok": True, "deleted_count": deleted, "remaining_count": len(remaining_ids), "exports_updated": exports_updated})
 
 
-@app.post("/api/sales/reset")
-def reset_sales():
-    body = request.get_json(silent=True) or {}
-    if body.get("confirm") is not True:
-        return error("กรุณายืนยันก่อนรีเซตประวัติการขาย")
-    with database() as db:
-        db.execute("DELETE FROM sale_items")
-        db.execute("DELETE FROM sales")
-        db.execute("DELETE FROM sqlite_sequence WHERE name='sales'")
-    return jsonify({"ok": True, "message": "รีเซตประวัติการขายแล้ว"})
-
-
 @app.get("/api/dashboard")
 def dashboard():
     today = date.today().isoformat()
