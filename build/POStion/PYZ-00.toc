@@ -671,6 +671,7 @@
   ('et_xmlfile.xmlfile',
    'E:\\Proj\\POS\\POStion\\.venv\\Lib\\site-packages\\et_xmlfile\\xmlfile.py',
    'PYMODULE'),
+  ('filecmp', 'C:\\Program Files\\Python314\\Lib\\filecmp.py', 'PYMODULE'),
   ('fileinput', 'C:\\Program Files\\Python314\\Lib\\fileinput.py', 'PYMODULE'),
   ('flask',
    'E:\\Proj\\POS\\POStion\\.venv\\Lib\\site-packages\\flask\\__init__.py',

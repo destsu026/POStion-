@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import os
 import json
+import filecmp
 import re
+import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -20,19 +23,41 @@ import pandas as pd
 from flask import Flask, jsonify, render_template, request, send_file
 
 BASE_DIR = Path(__file__).resolve().parent
+CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "POStion"
+STORAGE_CONFIG_PATH = CONFIG_DIR / "storage.json"
 if os.environ.get("POSTION_DATA_DIR"):
     DEFAULT_DATA_DIR = Path(os.environ["POSTION_DATA_DIR"])
 elif getattr(sys, "frozen", False):
     DEFAULT_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "POStion" / "data"
 else:
     DEFAULT_DATA_DIR = BASE_DIR / "data"
-DATA_DIR = DEFAULT_DATA_DIR
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = DATA_DIR / "pos.db"
-EXPORT_DIR = DATA_DIR / "exports"
-EXPORT_DIR.mkdir(exist_ok=True)
-IMAGE_DIR = DATA_DIR / "product_images"
-IMAGE_DIR.mkdir(exist_ok=True)
+
+
+def configured_data_dir():
+    if os.environ.get("POSTION_DATA_DIR"):
+        return DEFAULT_DATA_DIR
+    try:
+        saved_path = json.loads(STORAGE_CONFIG_PATH.read_text(encoding="utf-8")).get("path")
+        if saved_path:
+            return Path(saved_path).expanduser()
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return DEFAULT_DATA_DIR
+
+
+def configure_data_dir(path):
+    global DATA_DIR, DB_PATH, EXPORT_DIR, IMAGE_DIR
+    DATA_DIR = Path(path)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DB_PATH = DATA_DIR / "pos.db"
+    EXPORT_DIR = DATA_DIR / "exports"
+    EXPORT_DIR.mkdir(exist_ok=True)
+    IMAGE_DIR = DATA_DIR / "product_images"
+    IMAGE_DIR.mkdir(exist_ok=True)
+
+
+configure_data_dir(configured_data_dir())
+DATABASE_LOCK = threading.RLock()
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
 ALLOWED_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
@@ -49,12 +74,13 @@ def connect():
 
 @contextmanager
 def database():
-    db = connect()
-    try:
-        with db:
-            yield db
-    finally:
-        db.close()
+    with DATABASE_LOCK:
+        db = connect()
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
 
 def init_db():
@@ -482,8 +508,10 @@ def bulk_delete_sales():
     if find_open_export_file():
         return error("กรุณาปิดไฟล์ Excel ที่เปิดอยู่ก่อน แล้วลองลบบิลอีกครั้ง ระบบยังไม่ได้ลบบิล", 409)
 
-    db = connect()
+    DATABASE_LOCK.acquire()
+    db = None
     try:
+        db = connect()
         db.execute("PRAGMA foreign_keys=OFF")
         with db:
             placeholders = ",".join("?" for _ in sale_ids)
@@ -502,7 +530,9 @@ def bulk_delete_sales():
     except Exception as exc:
         return error("ลบบิลไม่สำเร็จ: " + str(exc), 500)
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+        DATABASE_LOCK.release()
 
     exports_updated = refresh_export_files()
     return jsonify({"ok": True, "deleted_count": deleted, "remaining_count": len(remaining_ids), "exports_updated": exports_updated})
@@ -545,6 +575,114 @@ def appearance_settings():
     with database() as db:
         db.execute("INSERT INTO app_meta(key,value) VALUES('appearance-settings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(settings),))
     return jsonify(settings)
+
+
+@app.route("/api/settings/storage", methods=["GET", "POST"])
+def storage_settings():
+    if request.method == "GET":
+        return jsonify({"path": str(DATA_DIR.resolve())})
+
+    body = request.get_json(silent=True) or {}
+    requested_path = body.get("path")
+    if not isinstance(requested_path, str) or not requested_path.strip() or len(requested_path) > 2048:
+        return error("กรุณาระบุโฟลเดอร์จัดเก็บที่ถูกต้อง")
+    try:
+        destination = Path(requested_path).expanduser()
+        if not destination.is_absolute():
+            return error("กรุณาเลือก path แบบเต็ม เช่น D:\\POStionData")
+        destination = destination.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return error("ไม่สามารถใช้ path ที่เลือกได้")
+
+    with DATABASE_LOCK:
+        source = DATA_DIR.resolve()
+        if destination == source:
+            return jsonify({"path": str(source), "copied_files": 0, "unchanged": True})
+        if destination in source.parents or source in destination.parents:
+            return error("กรุณาเลือกโฟลเดอร์ที่ไม่ซ้อนอยู่ภายในหรือล้อมโฟลเดอร์จัดเก็บปัจจุบัน")
+        if find_open_export_file():
+            return error("กรุณาปิดไฟล์ Excel ในโฟลเดอร์รายงานก่อนเปลี่ยนที่จัดเก็บ", 409)
+
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            target_db = destination / "pos.db"
+            if target_db.exists():
+                return error("โฟลเดอร์นี้มีฐานข้อมูล pos.db อยู่แล้ว กรุณาเลือกโฟลเดอร์จัดเก็บว่าง")
+
+            folders_to_copy = ("exports", "product_images")
+            for folder_name in folders_to_copy:
+                source_folder = source / folder_name
+                target_folder = destination / folder_name
+                if not source_folder.exists():
+                    continue
+                for source_file in source_folder.rglob("*"):
+                    if not source_file.is_file():
+                        continue
+                    target_file = target_folder / source_file.relative_to(source_folder)
+                    if target_file.exists() and not filecmp.cmp(source_file, target_file, shallow=False):
+                        return error(f"มีไฟล์ชื่อซ้ำในโฟลเดอร์ปลายทาง: {target_file.name} กรุณาเลือกโฟลเดอร์ว่าง")
+
+            destination.mkdir(parents=True, exist_ok=True)
+            source_db = sqlite3.connect(DB_PATH)
+            target_db_conn = None
+            try:
+                target_db_conn = sqlite3.connect(target_db)
+                source_db.backup(target_db_conn)
+                target_db_conn.commit()
+            finally:
+                if target_db_conn is not None:
+                    target_db_conn.close()
+                source_db.close()
+
+            copied_files = 1
+            for folder_name in folders_to_copy:
+                source_folder = source / folder_name
+                if not source_folder.exists():
+                    continue
+                for source_file in source_folder.rglob("*"):
+                    if not source_file.is_file():
+                        continue
+                    target_file = destination / folder_name / source_file.relative_to(source_folder)
+                    if target_file.exists():
+                        continue
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source_file, target_file)
+                    copied_files += 1
+
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            config_temp = STORAGE_CONFIG_PATH.with_suffix(".tmp")
+            config_temp.write_text(json.dumps({"path": str(destination)}, ensure_ascii=False), encoding="utf-8")
+            os.replace(config_temp, STORAGE_CONFIG_PATH)
+            configure_data_dir(destination)
+            old_data_removed = remove_storage_data(source)
+        except (OSError, sqlite3.Error) as exc:
+            return error("เปลี่ยนที่จัดเก็บไม่สำเร็จ: " + str(exc), 500)
+
+    return jsonify({"path": str(DATA_DIR.resolve()), "copied_files": copied_files, "unchanged": False, "old_data_removed": old_data_removed})
+
+
+def remove_storage_data(path):
+    """Remove only POStion's known data from a location after migration succeeds."""
+    removed = True
+    for filename in ("pos.db", "pos.db-wal", "pos.db-shm", "pos.db-journal"):
+        try:
+            (path / filename).unlink(missing_ok=True)
+        except OSError:
+            removed = False
+    for folder_name in ("exports", "product_images"):
+        folder = path / folder_name
+        try:
+            if folder.is_symlink() or folder.is_file():
+                folder.unlink(missing_ok=True)
+            elif folder.is_dir():
+                shutil.rmtree(folder)
+        except OSError:
+            removed = False
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+    return removed
 
 
 def sales_export_frame(db, start, end):
@@ -636,6 +774,16 @@ def free_port():
         return sock.getsockname()[1]
 
 
+class DesktopAPI:
+    def choose_storage_directory(self):
+        try:
+            import webview
+            selected = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG, directory=str(DATA_DIR))
+            return selected[0] if selected else ""
+        except (ImportError, IndexError, AttributeError, RuntimeError):
+            return ""
+
+
 def main():
     init_db()
     port = free_port()
@@ -647,7 +795,7 @@ def main():
         except OSError: time.sleep(.1)
     try:
         import webview
-        webview.create_window("POStion · ระบบขายหน้าร้าน", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa")
+        webview.create_window("POStion · ระบบขายหน้าร้าน", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa", js_api=DesktopAPI())
         webview.start()
     except ImportError:
         webbrowser.open(url)
