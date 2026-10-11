@@ -1,0 +1,673 @@
+"""Thai POS desktop application: Flask + SQLite + pywebview + Excel export."""
+from __future__ import annotations
+
+import os
+import json
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from werkzeug.utils import secure_filename
+
+import pandas as pd
+from flask import Flask, jsonify, render_template, request, send_file
+
+BASE_DIR = Path(__file__).resolve().parent
+if os.environ.get("POSTION_DATA_DIR"):
+    DEFAULT_DATA_DIR = Path(os.environ["POSTION_DATA_DIR"])
+elif getattr(sys, "frozen", False):
+    DEFAULT_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "POStion" / "data"
+else:
+    DEFAULT_DATA_DIR = BASE_DIR / "data"
+DATA_DIR = DEFAULT_DATA_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "pos.db"
+EXPORT_DIR = DATA_DIR / "exports"
+EXPORT_DIR.mkdir(exist_ok=True)
+IMAGE_DIR = DATA_DIR / "product_images"
+IMAGE_DIR.mkdir(exist_ok=True)
+app = Flask(__name__)
+app.config["JSON_AS_ASCII"] = False
+ALLOWED_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+DEFAULT_APPEARANCE = {"mode": "light", "color_theme": "lavender", "font_size": 16}
+
+
+def connect():
+    import sqlite3
+    db = sqlite3.connect(DB_PATH, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+@contextmanager
+def database():
+    db = connect()
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def init_db():
+    with database() as db:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS products (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+          sku TEXT NOT NULL UNIQUE, category TEXT NOT NULL DEFAULT 'ทั่วไป',
+          price REAL NOT NULL CHECK(price >= 0), cost_price REAL, stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
+          image_filename TEXT,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS product_code_products (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS product_code_types (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS product_categories (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+          code TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS product_name_presets (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+          code TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS app_meta (
+          key TEXT PRIMARY KEY, value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sales (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, total REAL NOT NULL,
+          amount_received REAL NOT NULL DEFAULT 0, transfer_amount REAL NOT NULL DEFAULT 0,
+          change_amount REAL NOT NULL DEFAULT 0,
+          payment_method TEXT NOT NULL DEFAULT 'เงินสด', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS sale_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, sale_id INTEGER NOT NULL REFERENCES sales(id),
+          product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+          product_name TEXT NOT NULL, sku TEXT NOT NULL, quantity INTEGER NOT NULL,
+          unit_price REAL NOT NULL, subtotal REAL NOT NULL, unit_cost REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(created_at);
+        CREATE INDEX IF NOT EXISTS idx_items_sale ON sale_items(sale_id);
+        """)
+        product_columns = {row[1] for row in db.execute("PRAGMA table_info(products)")}
+        if "image_filename" not in product_columns:
+            db.execute("ALTER TABLE products ADD COLUMN image_filename TEXT")
+        if "cost_price" not in product_columns:
+            db.execute("ALTER TABLE products ADD COLUMN cost_price REAL")
+        sale_columns = {row[1] for row in db.execute("PRAGMA table_info(sales)")}
+        if "amount_received" not in sale_columns:
+            db.execute("ALTER TABLE sales ADD COLUMN amount_received REAL NOT NULL DEFAULT 0")
+        if "transfer_amount" not in sale_columns:
+            db.execute("ALTER TABLE sales ADD COLUMN transfer_amount REAL NOT NULL DEFAULT 0")
+        if "change_amount" not in sale_columns:
+            db.execute("ALTER TABLE sales ADD COLUMN change_amount REAL NOT NULL DEFAULT 0")
+        sale_item_columns = {row[1] for row in db.execute("PRAGMA table_info(sale_items)")}
+        if "unit_cost" not in sale_item_columns:
+            db.execute("ALTER TABLE sale_items ADD COLUMN unit_cost REAL")
+        if not db.execute("SELECT 1 FROM app_meta WHERE key='catalog-lists-seeded'").fetchone():
+            if db.execute("SELECT COUNT(*) FROM product_categories").fetchone()[0] == 0:
+                categories = [row[0] for row in db.execute("SELECT DISTINCT category FROM products ORDER BY category")]
+                db.executemany("INSERT INTO product_categories(name,code) VALUES(?,?)", ((name, f"{index:03d}") for index, name in enumerate(categories, 1)))
+            if db.execute("SELECT COUNT(*) FROM product_name_presets").fetchone()[0] == 0:
+                names = [row[0] for row in db.execute("SELECT DISTINCT name FROM products ORDER BY name")]
+                for name in names:
+                    db.execute("INSERT INTO product_name_presets(name,code) VALUES(?,?)", (name, next_product_code(db, name)))
+            db.execute("INSERT INTO app_meta(key,value) VALUES('catalog-lists-seeded','1')")
+
+
+def error(message, status=400):
+    return jsonify({"error": message}), status
+
+
+def next_category_code(db):
+    values = [int(row[0]) for row in db.execute("SELECT code FROM product_categories WHERE code GLOB '[0-9][0-9][0-9]'")]
+    return f"{max(values, default=0) + 1:03d}"
+
+
+def product_code_prefix(name):
+    return "".join(ch for ch in str(name).strip().upper() if not ch.isspace())[:4] or "SKU"
+
+
+def next_product_code(db, name):
+    base = product_code_prefix(name)
+    used_codes = {str(row[0]).upper() for row in db.execute("SELECT code FROM product_name_presets")}
+    if base not in used_codes:
+        return base
+    prefix = base[:3]
+    suffix = 1
+    while f"{prefix}{suffix}" in used_codes:
+        suffix += 1
+    return f"{prefix}{suffix}"
+
+
+def next_product_sku(db, category_name, product_name, name_reference=None):
+    category = db.execute("SELECT code FROM product_categories WHERE name=?", (category_name,)).fetchone()
+    preset_name = name_reference or product_name
+    preset = db.execute("SELECT code FROM product_name_presets WHERE name=?", (preset_name,)).fetchone()
+    category_code = category[0] if category else "000"
+    name_code = preset[0] if preset else product_code_prefix(product_name)
+    prefix = f"{name_code}{category_code}"
+    existing = [row[0] for row in db.execute("SELECT sku FROM products WHERE sku LIKE ?", (prefix + "%",))]
+    numbers = [int(sku[len(prefix):]) for sku in existing if sku[len(prefix):].isdigit()]
+    return f"{prefix}{max(numbers, default=0) + 1:03d}"
+
+
+def save_product_image(file):
+    if not file or not file.filename:
+        return None
+    safe_name = secure_filename(file.filename)
+    extension = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
+    if extension not in ALLOWED_IMAGE_EXTENSIONS:
+        raise ValueError("รองรับเฉพาะไฟล์ JPG, PNG หรือ WebP")
+    filename = f"{uuid.uuid4().hex}.{extension}"
+    file.save(IMAGE_DIR / filename)
+    return filename
+
+
+def public_product(row):
+    product = dict(row)
+    product["image_url"] = f"/product-images/{product['image_filename']}" if product.get("image_filename") else None
+    return product
+
+
+@app.get("/")
+def home():
+    return render_template("index.html")
+
+
+@app.get("/api/products")
+def products():
+    with database() as db:
+        rows = db.execute("SELECT * FROM products ORDER BY name").fetchall()
+    return jsonify([public_product(row) for row in rows])
+
+
+@app.get("/api/product-codes")
+def product_codes():
+    with database() as db:
+        products_codes = [row[0] for row in db.execute("SELECT code FROM product_code_products ORDER BY code")]
+        type_codes = [row[0] for row in db.execute("SELECT code FROM product_code_types ORDER BY code")]
+    return jsonify({"products": products_codes, "types": type_codes})
+
+
+@app.post("/api/product-codes")
+def add_product_code():
+    body = request.get_json(silent=True) or {}
+    kind, code = str(body.get("kind", "")), str(body.get("code", "")).strip().upper()
+    valid = (kind == "product" and 1 <= len(code) <= 5 and code.isalpha()) or (kind == "type" and len(code) == 4 and code[0].isalpha() and code[1:].isdigit())
+    if not valid:
+        return error("รหัสสินค้าให้ใส่ตัวอักษร 1–5 ตัว และลักษณะสินค้าให้ใส่ตัวอักษร 1 ตัวตามด้วยตัวเลข 3 ตัว")
+    table = "product_code_products" if kind == "product" else "product_code_types"
+    try:
+        with database() as db:
+            db.execute(f"INSERT INTO {table}(code) VALUES(?)", (code,))
+        return jsonify({"code": code}), 201
+    except Exception:
+        return error("รหัสนี้มีอยู่แล้ว")
+
+
+@app.delete("/api/product-codes/<kind>/<code>")
+def delete_product_code(kind, code):
+    if kind not in {"product", "type"}:
+        return error("ประเภทรหัสไม่ถูกต้อง")
+    table = "product_code_products" if kind == "product" else "product_code_types"
+    with database() as db:
+        cur = db.execute(f"DELETE FROM {table} WHERE code=?", (code.upper(),))
+        if not cur.rowcount:
+            return error("ไม่พบรหัสที่ต้องการลบ", 404)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/catalog-lists")
+def catalog_lists():
+    with database() as db:
+        categories = [dict(row) for row in db.execute("SELECT id,name,code FROM product_categories ORDER BY name")]
+        names = [dict(row) for row in db.execute("SELECT id,name,code FROM product_name_presets ORDER BY name")]
+    return jsonify({"categories": categories, "names": names})
+
+
+@app.post("/api/catalog-lists/<kind>")
+def add_catalog_list_item(kind):
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name", "")).strip()
+    mode = body.get("mode", "auto")
+    if kind not in {"categories", "names"}:
+        return error("ประเภทรายการไม่ถูกต้อง")
+    if not name or len(name) > 80:
+        return error("กรุณากรอกชื่อไม่เกิน 80 ตัวอักษร")
+    try:
+        with database() as db:
+            if kind == "categories":
+                code = next_category_code(db) if mode == "auto" else str(body.get("code", "")).strip()
+                if len(code) != 3 or not code.isdigit():
+                    return error("รหัสหมวดหมู่ต้องเป็นตัวเลข 3 หลัก")
+                db.execute("INSERT INTO product_categories(name,code) VALUES(?,?)", (name, code))
+            else:
+                code = next_product_code(db, name) if mode == "auto" else str(body.get("code", "")).strip().upper()
+                if not code or len(code) > 12:
+                    return error("รหัสชื่อสินค้าต้องมี 1–12 ตัวอักษร")
+                db.execute("INSERT INTO product_name_presets(name,code) VALUES(?,?)", (name, code))
+        return jsonify({"name": name, "code": code}), 201
+    except Exception:
+        return error("ชื่อหรือรหัสนี้มีอยู่แล้ว")
+
+
+@app.post("/api/catalog-lists/<kind>/bulk-delete")
+def delete_catalog_list_items(kind):
+    if kind not in {"categories", "names"}:
+        return error("ประเภทรายการไม่ถูกต้อง")
+    ids = (request.get_json(silent=True) or {}).get("ids", [])
+    if not isinstance(ids, list) or not ids:
+        return error("กรุณาเลือกรายการที่ต้องการลบ")
+    try:
+        ids = list(dict.fromkeys(int(value) for value in ids))
+    except (TypeError, ValueError):
+        return error("รายการที่เลือกลบไม่ถูกต้อง")
+    table = "product_categories" if kind == "categories" else "product_name_presets"
+    with database() as db:
+        placeholders = ",".join("?" for _ in ids)
+        db.execute(f"DELETE FROM {table} WHERE id IN ({placeholders})", ids)
+    return jsonify({"ok": True})
+
+
+@app.get("/product-images/<path:filename>")
+def product_image(filename):
+    return send_file(IMAGE_DIR / secure_filename(filename))
+
+
+@app.post("/api/products")
+def add_product():
+    body = request.form if request.content_type and request.content_type.startswith("multipart/form-data") else (request.get_json(silent=True) or {})
+    image_filename = None
+    try:
+        image_filename = save_product_image(request.files.get("image"))
+        name, sku = str(body.get("name", "")).strip(), str(body.get("sku", "")).strip().upper()
+        category = str(body.get("category", "ทั่วไป")).strip() or "ทั่วไป"
+        if body.get("sku_mode") == "auto":
+            with database() as db:
+                sku = next_product_sku(db, category, name, str(body.get("sku_name_reference", "")).strip() or None)
+        price, stock = float(body.get("price", 0)), int(body.get("stock", 0))
+        cost_value = body.get("cost_price", "")
+        cost_price = None if cost_value in (None, "") else float(cost_value)
+        if not name or not sku or price < 0 or (cost_price is not None and cost_price < 0) or stock < 0:
+            return error("กรุณากรอกข้อมูลสินค้าให้ถูกต้อง")
+        with database() as db:
+            cur = db.execute("INSERT INTO products(name,sku,category,price,cost_price,stock,image_filename) VALUES(?,?,?,?,?,?,?)", (name, sku, category, price, cost_price, stock, image_filename))
+            row = db.execute("SELECT * FROM products WHERE id=?", (cur.lastrowid,)).fetchone()
+        return jsonify(public_product(row)), 201
+    except ValueError as exc:
+        return error(str(exc))
+    except (ValueError, TypeError):
+        return error("ราคาและจำนวนสต็อกต้องเป็นตัวเลข")
+    except Exception as exc:
+        return error("บันทึกสินค้าไม่สำเร็จ: " + str(exc))
+
+
+@app.put("/api/products/<int:product_id>")
+def update_product(product_id):
+    body = request.form if request.content_type and request.content_type.startswith("multipart/form-data") else (request.get_json(silent=True) or {})
+    new_image = None
+    try:
+        if request.files.get("image"):
+            new_image = save_product_image(request.files.get("image"))
+        name, sku = str(body.get("name", "")).strip(), str(body.get("sku", "")).strip().upper()
+        category, price, stock = str(body.get("category", "ทั่วไป")).strip(), float(body.get("price", 0)), int(body.get("stock", 0))
+        cost_value = body.get("cost_price", "")
+        cost_price = None if cost_value in (None, "") else float(cost_value)
+        if body.get("sku_mode") == "auto":
+            with database() as db:
+                sku = next_product_sku(db, category, name, str(body.get("sku_name_reference", "")).strip() or None)
+        if not name or not sku or price < 0 or (cost_price is not None and cost_price < 0) or stock < 0: return error("กรุณากรอกข้อมูลสินค้าให้ถูกต้อง")
+        with database() as db:
+            old = db.execute("SELECT image_filename FROM products WHERE id=?", (product_id,)).fetchone()
+            if old is None: return error("ไม่พบสินค้า", 404)
+            db.execute("UPDATE products SET name=?,sku=?,category=?,price=?,cost_price=?,stock=?,image_filename=COALESCE(?,image_filename) WHERE id=?", (name,sku,category or "ทั่วไป",price,cost_price,stock,new_image,product_id))
+            if new_image and old["image_filename"]:
+                (IMAGE_DIR / old["image_filename"]).unlink(missing_ok=True)
+        return jsonify({"ok": True})
+    except ValueError as exc: return error(str(exc))
+    except (ValueError, TypeError): return error("ข้อมูลราคา/สต็อกไม่ถูกต้อง")
+    except Exception as exc: return error("บันทึกไม่สำเร็จ: " + str(exc))
+
+
+@app.delete("/api/products/<int:product_id>")
+def delete_product(product_id):
+    with database() as db:
+        row = db.execute("SELECT image_filename FROM products WHERE id=?", (product_id,)).fetchone()
+        cur = db.execute("DELETE FROM products WHERE id=?", (product_id,))
+        if not cur.rowcount: return error("ไม่พบสินค้า", 404)
+    if row and row["image_filename"]:
+        (IMAGE_DIR / row["image_filename"]).unlink(missing_ok=True)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/products/bulk-delete")
+def bulk_delete_products():
+    body = request.get_json(silent=True) or {}
+    raw_ids = body.get("product_ids", [])
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return error("กรุณาเลือกรายการสินค้าที่ต้องการลบ")
+    try:
+        product_ids = list(dict.fromkeys(int(value) for value in raw_ids))
+    except (TypeError, ValueError):
+        return error("รายการสินค้าไม่ถูกต้อง")
+    with database() as db:
+        placeholders = ",".join("?" for _ in product_ids)
+        rows = db.execute(f"SELECT id,image_filename FROM products WHERE id IN ({placeholders})", product_ids).fetchall()
+        db.executemany("DELETE FROM products WHERE id=?", ((product_id,) for product_id in product_ids))
+    for row in rows:
+        if row["image_filename"]:
+            (IMAGE_DIR / row["image_filename"]).unlink(missing_ok=True)
+    deleted_ids = [row["id"] for row in rows]
+    return jsonify({"ok": True, "deleted_count": len(deleted_ids), "deleted_ids": deleted_ids})
+
+
+@app.post("/api/checkout")
+def checkout():
+    body = request.get_json(silent=True) or {}
+    items, payment = body.get("items", []), str(body.get("payment_method", "เงินสด"))
+    try:
+        tendered = round(float(body.get("amount_received", 0)), 2)
+        transferred = round(float(body.get("transfer_amount", 0)), 2)
+    except (TypeError, ValueError):
+        return error("จำนวนเงินที่รับมาไม่ถูกต้อง")
+    if tendered < 0 or transferred < 0: return error("จำนวนเงินที่รับมาต้องไม่ติดลบ")
+    if payment not in {"เงินสด", "โอน", "เงินสดกับโอน"}: return error("ช่องทางชำระเงินไม่ถูกต้อง")
+    if not isinstance(items, list) or not items: return error("กรุณาเพิ่มสินค้าในรายการ")
+    quantities = {}
+    try:
+        for item in items:
+            pid, qty = int(item["product_id"]), int(item["quantity"])
+            if qty < 1: return error("จำนวนสินค้าไม่ถูกต้อง")
+            quantities[pid] = quantities.get(pid, 0) + qty
+    except (KeyError, TypeError, ValueError): return error("รายการสินค้าไม่ถูกต้อง")
+    try:
+        with database() as db:
+            lines, total = [], 0
+            for pid, qty in quantities.items():
+                product = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+                if product is None: return error("ไม่พบสินค้าในรายการ")
+                if product["stock"] < qty: return error(f"สินค้า {product['name']} คงเหลือไม่พอ")
+                subtotal = round(product["price"] * qty, 2)
+                total += subtotal
+                lines.append((product, qty, subtotal))
+            total = round(total, 2)
+            if payment == "เงินสด":
+                transferred = 0
+                if tendered < total: return error("จำนวนเงินที่รับมายังไม่ครบยอดชำระ")
+                change = round(tendered - total, 2)
+            elif payment == "โอน":
+                tendered = 0
+                transferred = total
+                change = 0
+            else:
+                if tendered <= 0 or transferred <= 0: return error("กรุณากรอกยอดเงินสดและยอดโอน")
+                if transferred > total: return error("ยอดโอนต้องไม่เกินยอดชำระ")
+                if tendered + transferred < total: return error("ยอดเงินสดรวมกับยอดโอนยังไม่ครบยอดชำระ")
+                change = round(tendered + transferred - total, 2)
+            sold_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cur = db.execute("INSERT INTO sales(total,amount_received,transfer_amount,change_amount,payment_method,created_at) VALUES(?,?,?,?,?,?)", (total, tendered, transferred, change, payment, sold_at))
+            sale_id = cur.lastrowid
+            for p, qty, subtotal in lines:
+                db.execute("INSERT INTO sale_items(sale_id,product_id,product_name,sku,quantity,unit_price,subtotal,unit_cost) VALUES(?,?,?,?,?,?,?,?)", (sale_id,p["id"],p["name"],p["sku"],qty,p["price"],subtotal,p["cost_price"]))
+                db.execute("UPDATE products SET stock=stock-? WHERE id=?", (qty,p["id"]))
+        return jsonify({"id": sale_id, "total": total, "amount_received": tendered, "transfer_amount": transferred, "change_amount": change, "created_at": datetime.now().isoformat(timespec="seconds")})
+    except Exception as exc: return error("บันทึกการขายไม่สำเร็จ: " + str(exc), 500)
+
+
+@app.get("/api/sales")
+def sales():
+    start, end = request.args.get("from", date.today().isoformat()), request.args.get("to", date.today().isoformat())
+    with database() as db:
+        rows = db.execute("""SELECT s.id,s.total,s.amount_received,s.transfer_amount,s.change_amount,s.payment_method,s.created_at,COUNT(si.id) item_count
+          FROM sales s LEFT JOIN sale_items si ON si.sale_id=s.id
+          WHERE date(s.created_at) BETWEEN ? AND ? GROUP BY s.id ORDER BY s.id DESC""", (start,end)).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+def is_export_file_open(path):
+    """Check whether another app currently prevents writing this workbook."""
+    if not path.exists():
+        return False
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            create_file = kernel32.CreateFileW
+            create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            create_file.restype = wintypes.HANDLE
+            handle = create_file(str(path), 0x80000000 | 0x40000000, 0, None, 3, 0x80, None)
+            invalid_handle = ctypes.c_void_p(-1).value
+            if handle == invalid_handle:
+                return True
+            kernel32.CloseHandle(handle)
+        else:
+            with path.open("r+b"):
+                pass
+    except OSError:
+        return True
+    return False
+
+
+def find_open_export_file():
+    """Return the first saved sales workbook that another app has locked."""
+    return next((path for path in EXPORT_DIR.glob("sales_*.xlsx") if is_export_file_open(path)), None)
+
+
+@app.post("/api/sales/bulk-delete")
+def bulk_delete_sales():
+    raw_ids = (request.get_json(silent=True) or {}).get("sale_ids", [])
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return error("กรุณาเลือกบิลที่ต้องการลบ")
+    try:
+        sale_ids = list(dict.fromkeys(int(value) for value in raw_ids))
+        if any(value < 1 for value in sale_ids):
+            raise ValueError
+    except (TypeError, ValueError):
+        return error("รายการบิลไม่ถูกต้อง")
+
+    if find_open_export_file():
+        return error("กรุณาปิดไฟล์ Excel ที่เปิดอยู่ก่อน แล้วลองลบบิลอีกครั้ง ระบบยังไม่ได้ลบบิล", 409)
+
+    db = connect()
+    try:
+        db.execute("PRAGMA foreign_keys=OFF")
+        with db:
+            placeholders = ",".join("?" for _ in sale_ids)
+            db.execute(f"DELETE FROM sale_items WHERE sale_id IN ({placeholders})", sale_ids)
+            deleted = db.execute(f"DELETE FROM sales WHERE id IN ({placeholders})", sale_ids).rowcount
+            remaining_ids = [row[0] for row in db.execute("SELECT id FROM sales ORDER BY id")]
+            db.execute("UPDATE sale_items SET sale_id=-sale_id")
+            db.execute("UPDATE sales SET id=-id")
+            for new_id, old_id in enumerate(remaining_ids, 1):
+                db.execute("UPDATE sales SET id=? WHERE id=?", (new_id, -old_id))
+                db.execute("UPDATE sale_items SET sale_id=? WHERE sale_id=?", (new_id, -old_id))
+            db.execute("DELETE FROM sqlite_sequence WHERE name='sales'")
+            if remaining_ids:
+                db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('sales',?)", (len(remaining_ids),))
+        db.execute("PRAGMA foreign_keys=ON")
+    except Exception as exc:
+        return error("ลบบิลไม่สำเร็จ: " + str(exc), 500)
+    finally:
+        db.close()
+
+    exports_updated = refresh_export_files()
+    return jsonify({"ok": True, "deleted_count": deleted, "remaining_count": len(remaining_ids), "exports_updated": exports_updated})
+
+
+@app.post("/api/sales/reset")
+def reset_sales():
+    body = request.get_json(silent=True) or {}
+    if body.get("confirm") is not True:
+        return error("กรุณายืนยันก่อนรีเซตประวัติการขาย")
+    with database() as db:
+        db.execute("DELETE FROM sale_items")
+        db.execute("DELETE FROM sales")
+        db.execute("DELETE FROM sqlite_sequence WHERE name='sales'")
+    return jsonify({"ok": True, "message": "รีเซตประวัติการขายแล้ว"})
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    today = date.today().isoformat()
+    with database() as db:
+        summary = db.execute("SELECT COUNT(*) orders,COALESCE(SUM(total),0) revenue FROM sales WHERE date(created_at)=?", (today,)).fetchone()
+        stock = db.execute("SELECT COUNT(*) products,COALESCE(SUM(stock),0) units,SUM(CASE WHEN stock<=5 THEN 1 ELSE 0 END) low_stock FROM products").fetchone()
+        recent = db.execute("SELECT id,total,payment_method,created_at FROM sales ORDER BY id DESC LIMIT 5").fetchall()
+        popular = db.execute("SELECT product_name,SUM(quantity) qty FROM sale_items GROUP BY product_name ORDER BY qty DESC LIMIT 5").fetchall()
+    return jsonify({"orders":summary["orders"],"revenue":summary["revenue"],"products":stock["products"],"units":stock["units"],"low_stock":stock["low_stock"] or 0,"recent":[dict(x) for x in recent],"popular":[dict(x) for x in popular]})
+
+
+@app.route("/api/settings/appearance", methods=["GET", "POST"])
+def appearance_settings():
+    if request.method == "GET":
+        with database() as db:
+            row = db.execute("SELECT value FROM app_meta WHERE key='appearance-settings'").fetchone()
+        if row:
+            try:
+                saved = json.loads(row["value"])
+                return jsonify({**DEFAULT_APPEARANCE, **saved, "has_saved": True})
+            except (TypeError, ValueError):
+                pass
+        return jsonify({**DEFAULT_APPEARANCE, "has_saved": False})
+
+    body = request.get_json(silent=True) or {}
+    mode = body.get("mode")
+    color_theme = body.get("color_theme")
+    try:
+        font_size = int(body.get("font_size"))
+    except (TypeError, ValueError):
+        return error("ขนาดตัวอักษรไม่ถูกต้อง")
+    if mode not in {"light", "dark"} or color_theme not in {"lavender", "ocean", "mint", "warm"} or not 12 <= font_size <= 24:
+        return error("ค่าการตั้งค่าไม่ถูกต้อง")
+    settings = {"mode": mode, "color_theme": color_theme, "font_size": font_size}
+    with database() as db:
+        db.execute("INSERT INTO app_meta(key,value) VALUES('appearance-settings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(settings),))
+    return jsonify(settings)
+
+
+def sales_export_frame(db, start, end):
+    return pd.read_sql_query("""SELECT s.id AS 'เลขที่บิล',s.created_at AS 'วันเวลา',s.payment_method AS 'ช่องทางชำระ',
+          s.total AS 'รวมราคาขายทั้งหมด',s.amount_received AS 'เงินสด',s.transfer_amount AS 'ยอดโอน',s.change_amount AS 'เงินทอน',
+          si.product_name AS 'สินค้า',si.sku AS 'รหัสสินค้า',si.quantity AS 'จำนวน',si.unit_price AS 'ราคาต่อหน่วย',si.subtotal AS 'รวม',
+          COALESCE(si.unit_cost,p.cost_price) AS 'ต้นทุนต่อหน่วย',NULL AS 'ต้นทุนรวม',NULL AS 'กำไร/ขาดทุน'
+          FROM sales s JOIN sale_items si ON si.sale_id=s.id LEFT JOIN products p ON p.id=si.product_id
+          WHERE date(s.created_at) BETWEEN ? AND ? ORDER BY s.id DESC""", db, params=(start,end))
+
+
+def write_sales_workbook(path, df):
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        sheets = [("รายการทั้งหมด", df)]
+        for method, sheet_name in (("เงินสด", "เงินสด"), ("โอน", "โอน"), ("เงินสดกับโอน", "เงินสด+โอน")):
+            sheets.append((sheet_name, df[df["ช่องทางชำระ"] == method]))
+        for sheet_name, sheet_df in sheets:
+            sheet_df.to_excel(writer, sheet_name=sheet_name, index=False)
+            sheet = writer.sheets[sheet_name]
+            sheet.freeze_panes = "A2"
+            last_detail_row = max(2, len(sheet_df) + 1)
+            total_row = last_detail_row + 1
+            sheet.auto_filter.ref = f"A1:O{last_detail_row}"
+            for row in range(2, last_detail_row + 1):
+                sheet.cell(row, 14, f'=IF(M{row}="","",J{row}*M{row})')
+                sheet.cell(row, 15, f'=IF(N{row}="","",L{row}-N{row})')
+            sheet.cell(total_row, 11, "รวมยอดขาย")
+            sheet.cell(total_row, 12, f"=SUM(L2:L{last_detail_row})")
+            sheet.cell(total_row + 1, 13, "ต้นทุนรวม")
+            sheet.cell(total_row + 1, 14, f'=IF(COUNT(M2:M{last_detail_row})<COUNTA(H2:H{last_detail_row}),"กรอกต้นทุนสินค้าให้ครบ",SUM(N2:N{last_detail_row}))')
+            sheet.cell(total_row + 2, 13, "กำไร/ขาดทุนขั้นต้น")
+            sheet.cell(total_row + 2, 15, f'=IF(COUNT(M2:M{last_detail_row})<COUNTA(H2:H{last_detail_row}),"กรอกต้นทุนสินค้าให้ครบ",L{total_row}-SUM(N2:N{last_detail_row}))')
+            for summary_row in (total_row, total_row + 1, total_row + 2):
+                for cell in sheet[summary_row]:
+                    cell.font = cell.font.copy(bold=True)
+            for row in range(2, total_row + 3):
+                for column in range(11, 16):
+                    sheet.cell(row, column).number_format = '#,##0.00;[Red]-#,##0.00'
+            for column in sheet.columns:
+                letter = column[0].column_letter
+                sheet.column_dimensions[letter].width = min(max(max(len(str(cell.value or "")) for cell in column) + 2, 12), 32)
+
+
+def refresh_export_files():
+    refreshed = True
+    for path in EXPORT_DIR.glob("sales_*.xlsx"):
+        match = re.fullmatch(r"sales_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.xlsx", path.name)
+        if not match:
+            continue
+        try:
+            with database() as db:
+                df = sales_export_frame(db, *match.groups())
+            write_sales_workbook(path, df)
+        except Exception:
+            refreshed = False
+    return refreshed
+
+
+@app.get("/api/export")
+def export_excel():
+    start, end = request.args.get("from", date.today().isoformat()), request.args.get("to", date.today().isoformat())
+    with database() as db:
+        df = sales_export_frame(db, start, end)
+    path = EXPORT_DIR / f"sales_{start}_{end}.xlsx"
+    if is_export_file_open(path):
+        return error("กรุณาปิดไฟล์ Excel รายงานนี้ก่อน ระบบยังไม่ได้อัปเดตหรือส่งออกไฟล์", 409)
+    write_sales_workbook(path, df)
+    return send_file(path, as_attachment=True, download_name=path.name, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.post("/api/open-exports")
+def open_exports_folder():
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        if sys.platform == "win32":
+            os.startfile(EXPORT_DIR)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(EXPORT_DIR)])
+        else:
+            subprocess.Popen(["xdg-open", str(EXPORT_DIR)])
+    except OSError:
+        return error("เปิดโฟลเดอร์ Excel ไม่สำเร็จ")
+    return jsonify({"ok": True, "path": str(EXPORT_DIR)})
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def main():
+    init_db()
+    port = free_port()
+    threading.Thread(target=lambda: app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True), daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    for _ in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=.2): break
+        except OSError: time.sleep(.1)
+    try:
+        import webview
+        webview.create_window("POStion · ระบบขายหน้าร้าน", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa")
+        webview.start()
+    except ImportError:
+        webbrowser.open(url)
+        print("pywebview is unavailable. Open:", url)
+        try:
+            while True: time.sleep(1)
+        except KeyboardInterrupt: pass
+
+
+if __name__ == "__main__":
+    main()
