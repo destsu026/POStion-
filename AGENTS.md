@@ -19,6 +19,7 @@ This repository contains POStation, a Windows desktop point-of-sale app built wi
 
 - Keep UI text and behavior consistent with the existing Thai-language interface.
 - Preserve existing settings and data migration behavior when changing storage code.
+- After every system fix or feature addition, test-run the app before considering the work complete. Confirm that the app starts and that every menu can be opened and clicked. If an error occurs, the app fails to open, or any menu cannot be used, fix the specific issue and repeat the test-run until those checks pass.
 - For UI changes, update the source templates/static files first, then rebuild the executable when the user asks for an updated EXE.
 - Use the project's Windows virtual environment and PyInstaller spec for release builds. Confirm the output filename and location after a build.
 - Do not delete old build outputs or user data unless the user explicitly asks for cleanup.
