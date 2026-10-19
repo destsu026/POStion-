@@ -33,7 +33,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='POStion 1.0.0',
+    name='POStation 1.0.0',
     icon='assets/postion.ico',
     debug=False,
     bootloader_ignore_signals=False,

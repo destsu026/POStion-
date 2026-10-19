@@ -10,7 +10,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onefile --name POStion --add-data "templates;templates" --add-data "static;static" --collect-all webview --collect-all pandas --collect-all openpyxl app.py
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onefile --name "POStation 1.0.0" --add-data "templates;templates" --add-data "static;static" --collect-all webview --collect-all pandas --collect-all openpyxl app.py
 if errorlevel 1 (
   echo.
   echo Build failed. Review the error above.
@@ -18,6 +18,6 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
-echo Build complete: dist\POStion.exe
+echo Build complete: dist\POStation 1.0.0.exe
 echo Copy this single EXE file to the target Windows computer.
 pause

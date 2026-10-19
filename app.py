@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import json
 import filecmp
+import math
 import re
 import shutil
 import socket
@@ -110,8 +111,25 @@ def init_db():
         CREATE TABLE IF NOT EXISTS app_meta (
           key TEXT PRIMARY KEY, value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+          location TEXT NOT NULL DEFAULT '', booth_name TEXT NOT NULL DEFAULT '',
+          booth_number TEXT NOT NULL DEFAULT '', event_date TEXT NOT NULL DEFAULT '',
+          details TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS event_sellers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, products_text TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS event_products (
+          event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+          product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+          PRIMARY KEY(event_id,product_id)
+        );
         CREATE TABLE IF NOT EXISTS sales (
           id INTEGER PRIMARY KEY AUTOINCREMENT, total REAL NOT NULL,
+          discount REAL NOT NULL DEFAULT 0,
           amount_received REAL NOT NULL DEFAULT 0, transfer_amount REAL NOT NULL DEFAULT 0,
           change_amount REAL NOT NULL DEFAULT 0,
           payment_method TEXT NOT NULL DEFAULT 'เงินสด', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -121,6 +139,14 @@ def init_db():
           product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
           product_name TEXT NOT NULL, sku TEXT NOT NULL, quantity INTEGER NOT NULL,
           unit_price REAL NOT NULL, subtotal REAL NOT NULL, unit_cost REAL
+        );
+        CREATE TABLE IF NOT EXISTS deleted_sales (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, original_sale_id INTEGER NOT NULL,
+          total REAL NOT NULL, discount REAL NOT NULL DEFAULT 0,
+          amount_received REAL NOT NULL DEFAULT 0, transfer_amount REAL NOT NULL DEFAULT 0,
+          change_amount REAL NOT NULL DEFAULT 0, payment_method TEXT NOT NULL,
+          sale_created_at TEXT NOT NULL, deleted_at TEXT NOT NULL,
+          reason TEXT NOT NULL, items_json TEXT NOT NULL DEFAULT '[]'
         );
         CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(created_at);
         CREATE INDEX IF NOT EXISTS idx_items_sale ON sale_items(sale_id);
@@ -137,6 +163,10 @@ def init_db():
             db.execute("ALTER TABLE sales ADD COLUMN transfer_amount REAL NOT NULL DEFAULT 0")
         if "change_amount" not in sale_columns:
             db.execute("ALTER TABLE sales ADD COLUMN change_amount REAL NOT NULL DEFAULT 0")
+        if "discount" not in sale_columns:
+            db.execute("ALTER TABLE sales ADD COLUMN discount REAL NOT NULL DEFAULT 0")
+        if "event_id" not in sale_columns:
+            db.execute("ALTER TABLE sales ADD COLUMN event_id INTEGER REFERENCES events(id) ON DELETE SET NULL")
         sale_item_columns = {row[1] for row in db.execute("PRAGMA table_info(sale_items)")}
         if "unit_cost" not in sale_item_columns:
             db.execute("ALTER TABLE sale_items ADD COLUMN unit_cost REAL")
@@ -398,16 +428,134 @@ def bulk_delete_products():
     return jsonify({"ok": True, "deleted_count": len(deleted_ids), "deleted_ids": deleted_ids})
 
 
+def event_payload(body):
+    name = str(body.get("name", "")).strip()
+    if not name:
+        return None, "กรุณากรอกชื่ออีเวนต์"
+    if len(name) > 160:
+        return None, "ชื่ออีเวนต์ต้องไม่เกิน 160 ตัวอักษร"
+    event_date = str(body.get("event_date", "")).strip()
+    if event_date:
+        try:
+            date.fromisoformat(event_date)
+        except ValueError:
+            return None, "วันที่จัดอีเวนต์ไม่ถูกต้อง"
+    sellers, product_ids = body.get("sellers", []), body.get("product_ids", [])
+    if not isinstance(sellers, list) or not isinstance(product_ids, list):
+        return None, "ข้อมูลผู้ขายหรือสินค้าไม่ถูกต้อง"
+    cleaned_sellers = []
+    for seller in sellers:
+        if not isinstance(seller, dict):
+            continue
+        seller_name = str(seller.get("name", "")).strip()
+        if seller_name:
+            cleaned_sellers.append((seller_name[:120], str(seller.get("products", "")).strip()[:1000]))
+    try:
+        cleaned_product_ids = list(dict.fromkeys(int(value) for value in product_ids))
+        if any(value < 1 for value in cleaned_product_ids):
+            raise ValueError
+    except (TypeError, ValueError):
+        return None, "รายการสินค้าไม่ถูกต้อง"
+    return {"name":name,"location":str(body.get("location", "")).strip()[:200],
+      "booth_name":str(body.get("booth_name", "")).strip()[:120],"booth_number":str(body.get("booth_number", "")).strip()[:60],
+      "event_date":event_date,"details":str(body.get("details", "")).strip()[:4000],
+      "sellers":cleaned_sellers,"product_ids":cleaned_product_ids}, None
+
+
+def persist_event(db, data, event_id=None):
+    if data["product_ids"]:
+        marks = ",".join("?" for _ in data["product_ids"])
+        count = db.execute(f"SELECT COUNT(*) FROM products WHERE id IN ({marks})", data["product_ids"]).fetchone()[0]
+        if count != len(data["product_ids"]):
+            raise ValueError("ไม่พบสินค้าบางรายการในคลังสินค้า")
+    values = (data["name"],data["location"],data["booth_name"],data["booth_number"],data["event_date"],data["details"])
+    if event_id is None:
+        event_id = db.execute("INSERT INTO events(name,location,booth_name,booth_number,event_date,details) VALUES(?,?,?,?,?,?)", values).lastrowid
+    else:
+        db.execute("UPDATE events SET name=?,location=?,booth_name=?,booth_number=?,event_date=?,details=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (*values,event_id))
+        db.execute("DELETE FROM event_sellers WHERE event_id=?", (event_id,))
+        db.execute("DELETE FROM event_products WHERE event_id=?", (event_id,))
+    db.executemany("INSERT INTO event_sellers(event_id,name,products_text) VALUES(?,?,?)", ((event_id,*seller) for seller in data["sellers"]))
+    db.executemany("INSERT INTO event_products(event_id,product_id) VALUES(?,?)", ((event_id,pid) for pid in data["product_ids"]))
+    return event_id
+
+
+@app.get("/api/events")
+def events():
+    with database() as db:
+        rows = db.execute("""SELECT e.*,
+          (SELECT COUNT(*) FROM event_sellers es WHERE es.event_id=e.id) seller_count,
+          (SELECT COUNT(*) FROM event_products ep WHERE ep.event_id=e.id) product_count,
+          (SELECT COUNT(*) FROM sales s WHERE s.event_id=e.id) sale_count
+          FROM events e ORDER BY CASE WHEN e.event_date='' THEN 1 ELSE 0 END,e.event_date DESC,e.id DESC""").fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+@app.post("/api/events")
+def create_event():
+    data, problem = event_payload(request.get_json(silent=True) or {})
+    if problem: return error(problem)
+    try:
+        with database() as db: event_id = persist_event(db, data)
+        return jsonify({"id":event_id}), 201
+    except (sqlite3.IntegrityError, ValueError) as exc:
+        return error(str(exc) or "บันทึกอีเวนต์ไม่สำเร็จ")
+
+
+@app.get("/api/events/<int:event_id>")
+def event_detail(event_id):
+    with database() as db:
+        event = db.execute("SELECT e.*,(SELECT COUNT(*) FROM sales s WHERE s.event_id=e.id) sale_count FROM events e WHERE e.id=?", (event_id,)).fetchone()
+        if event is None: return error("ไม่พบอีเวนต์นี้", 404)
+        sellers = db.execute("SELECT name,products_text FROM event_sellers WHERE event_id=? ORDER BY id", (event_id,)).fetchall()
+        product_rows = db.execute("SELECT p.* FROM products p JOIN event_products ep ON ep.product_id=p.id WHERE ep.event_id=? ORDER BY p.name", (event_id,)).fetchall()
+    return jsonify({**dict(event),"sellers":[{"name":row["name"],"products":row["products_text"]} for row in sellers],
+      "products":[public_product(row) for row in product_rows],"product_ids":[row["id"] for row in product_rows]})
+
+
+@app.put("/api/events/<int:event_id>")
+def update_event(event_id):
+    data, problem = event_payload(request.get_json(silent=True) or {})
+    if problem: return error(problem)
+    try:
+        with database() as db:
+            if not db.execute("SELECT 1 FROM events WHERE id=?", (event_id,)).fetchone(): return error("ไม่พบอีเวนต์นี้", 404)
+            persist_event(db, data, event_id)
+        return jsonify({"ok":True,"id":event_id})
+    except (sqlite3.IntegrityError, ValueError) as exc:
+        return error(str(exc) or "บันทึกอีเวนต์ไม่สำเร็จ")
+
+
+@app.get("/api/events/<int:event_id>/sales")
+def event_sales(event_id):
+    start, end = request.args.get("from", "0001-01-01"), request.args.get("to", date.today().isoformat())
+    with database() as db:
+        if not db.execute("SELECT 1 FROM events WHERE id=?", (event_id,)).fetchone(): return error("ไม่พบอีเวนต์นี้", 404)
+        rows = db.execute("""SELECT s.id,s.total,s.discount,s.payment_method,s.created_at,COUNT(si.id) item_count
+          FROM sales s LEFT JOIN sale_items si ON si.sale_id=s.id WHERE s.event_id=? AND date(s.created_at) BETWEEN ? AND ?
+          GROUP BY s.id ORDER BY s.id DESC""", (event_id,start,end)).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
 @app.post("/api/checkout")
 def checkout():
     body = request.get_json(silent=True) or {}
     items, payment = body.get("items", []), str(body.get("payment_method", "เงินสด"))
+    raw_event_id = body.get("event_id")
+    try:
+        event_id = int(raw_event_id) if raw_event_id not in (None, "") else None
+        if event_id is not None and event_id < 1: raise ValueError
+    except (TypeError, ValueError):
+        return error("อีเวนต์ไม่ถูกต้อง")
     try:
         tendered = round(float(body.get("amount_received", 0)), 2)
         transferred = round(float(body.get("transfer_amount", 0)), 2)
+        discount = round(float(body.get("discount_amount", 0)), 2)
     except (TypeError, ValueError):
-        return error("จำนวนเงินที่รับมาไม่ถูกต้อง")
-    if tendered < 0 or transferred < 0: return error("จำนวนเงินที่รับมาต้องไม่ติดลบ")
+        return error("จำนวนเงินหรือส่วนลดไม่ถูกต้อง")
+    if not all(math.isfinite(value) for value in (tendered, transferred, discount)):
+        return error("จำนวนเงินหรือส่วนลดไม่ถูกต้อง")
+    if tendered < 0 or transferred < 0 or discount < 0: return error("จำนวนเงินและส่วนลดต้องไม่ติดลบ")
     if payment not in {"เงินสด", "โอน", "เงินสดกับโอน"}: return error("ช่องทางชำระเงินไม่ถูกต้อง")
     if not isinstance(items, list) or not items: return error("กรุณาเพิ่มสินค้าในรายการ")
     quantities = {}
@@ -419,15 +567,24 @@ def checkout():
     except (KeyError, TypeError, ValueError): return error("รายการสินค้าไม่ถูกต้อง")
     try:
         with database() as db:
-            lines, total = [], 0
+            event_product_ids = None
+            if event_id is not None:
+                if not db.execute("SELECT 1 FROM events WHERE id=?", (event_id,)).fetchone():
+                    return error("ไม่พบอีเวนต์ที่เลือก")
+                event_product_ids = {row[0] for row in db.execute("SELECT product_id FROM event_products WHERE event_id=?", (event_id,))}
+                if any(pid not in event_product_ids for pid in quantities):
+                    return error("มีสินค้าในบิลที่ไม่ได้ร่วมรายการในอีเวนต์นี้")
+            lines, subtotal_total = [], 0
             for pid, qty in quantities.items():
                 product = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
                 if product is None: return error("ไม่พบสินค้าในรายการ")
                 if product["stock"] < qty: return error(f"สินค้า {product['name']} คงเหลือไม่พอ")
                 subtotal = round(product["price"] * qty, 2)
-                total += subtotal
+                subtotal_total += subtotal
                 lines.append((product, qty, subtotal))
-            total = round(total, 2)
+            subtotal_total = round(subtotal_total, 2)
+            if discount > subtotal_total: return error("ส่วนลดต้องไม่เกินยอดรวมสินค้า")
+            total = round(subtotal_total - discount, 2)
             if payment == "เงินสด":
                 transferred = 0
                 if tendered < total: return error("จำนวนเงินที่รับมายังไม่ครบยอดชำระ")
@@ -442,12 +599,12 @@ def checkout():
                 if tendered + transferred < total: return error("ยอดเงินสดรวมกับยอดโอนยังไม่ครบยอดชำระ")
                 change = round(tendered + transferred - total, 2)
             sold_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            cur = db.execute("INSERT INTO sales(total,amount_received,transfer_amount,change_amount,payment_method,created_at) VALUES(?,?,?,?,?,?)", (total, tendered, transferred, change, payment, sold_at))
+            cur = db.execute("INSERT INTO sales(total,discount,amount_received,transfer_amount,change_amount,payment_method,created_at,event_id) VALUES(?,?,?,?,?,?,?,?)", (total, discount, tendered, transferred, change, payment, sold_at,event_id))
             sale_id = cur.lastrowid
             for p, qty, subtotal in lines:
                 db.execute("INSERT INTO sale_items(sale_id,product_id,product_name,sku,quantity,unit_price,subtotal,unit_cost) VALUES(?,?,?,?,?,?,?,?)", (sale_id,p["id"],p["name"],p["sku"],qty,p["price"],subtotal,p["cost_price"]))
                 db.execute("UPDATE products SET stock=stock-? WHERE id=?", (qty,p["id"]))
-        return jsonify({"id": sale_id, "total": total, "amount_received": tendered, "transfer_amount": transferred, "change_amount": change, "created_at": datetime.now().isoformat(timespec="seconds")})
+        return jsonify({"id": sale_id, "total": total, "discount": discount, "amount_received": tendered, "transfer_amount": transferred, "change_amount": change, "created_at": datetime.now().isoformat(timespec="seconds")})
     except Exception as exc: return error("บันทึกการขายไม่สำเร็จ: " + str(exc), 500)
 
 
@@ -455,10 +612,30 @@ def checkout():
 def sales():
     start, end = request.args.get("from", date.today().isoformat()), request.args.get("to", date.today().isoformat())
     with database() as db:
-        rows = db.execute("""SELECT s.id,s.total,s.amount_received,s.transfer_amount,s.change_amount,s.payment_method,s.created_at,COUNT(si.id) item_count
+        rows = db.execute("""SELECT s.id,s.total,s.discount,s.amount_received,s.transfer_amount,s.change_amount,s.payment_method,s.created_at,COUNT(si.id) item_count
           FROM sales s LEFT JOIN sale_items si ON si.sale_id=s.id
           WHERE date(s.created_at) BETWEEN ? AND ? GROUP BY s.id ORDER BY s.id DESC""", (start,end)).fetchall()
     return jsonify([dict(row) for row in rows])
+
+
+@app.get("/api/sales/deleted")
+def deleted_sales():
+    start = request.args.get("from", date.today().isoformat())
+    end = request.args.get("to", date.today().isoformat())
+    with database() as db:
+        rows = db.execute("""SELECT id,original_sale_id,total,discount,payment_method,sale_created_at,
+          deleted_at,reason,items_json FROM deleted_sales
+          WHERE date(deleted_at) BETWEEN ? AND ? ORDER BY id DESC""", (start, end)).fetchall()
+    results = []
+    for row in rows:
+        item = dict(row)
+        try:
+            items = json.loads(item.pop("items_json") or "[]")
+        except (TypeError, ValueError):
+            items = []
+        item["item_count"] = len(items)
+        results.append(item)
+    return jsonify(results)
 
 
 def is_export_file_open(path):
@@ -495,7 +672,13 @@ def find_open_export_file():
 
 @app.post("/api/sales/bulk-delete")
 def bulk_delete_sales():
-    raw_ids = (request.get_json(silent=True) or {}).get("sale_ids", [])
+    payload = request.get_json(silent=True) or {}
+    raw_ids = payload.get("sale_ids", [])
+    reason = str(payload.get("reason", "")).strip()
+    if not reason:
+        return error("กรุณากรอกเหตุผลในการลบบิล")
+    if len(reason) > 500:
+        return error("เหตุผลต้องมีความยาวไม่เกิน 500 ตัวอักษร")
     if not isinstance(raw_ids, list) or not raw_ids:
         return error("กรุณาเลือกบิลที่ต้องการลบ")
     try:
@@ -515,6 +698,16 @@ def bulk_delete_sales():
         db.execute("PRAGMA foreign_keys=OFF")
         with db:
             placeholders = ",".join("?" for _ in sale_ids)
+            bills = db.execute(f"SELECT * FROM sales WHERE id IN ({placeholders}) ORDER BY id", sale_ids).fetchall()
+            deleted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for bill in bills:
+                items = [dict(row) for row in db.execute("""SELECT product_id,product_name,sku,quantity,
+                  unit_price,subtotal,unit_cost FROM sale_items WHERE sale_id=? ORDER BY id""", (bill["id"],)).fetchall()]
+                db.execute("""INSERT INTO deleted_sales(original_sale_id,total,discount,amount_received,
+                  transfer_amount,change_amount,payment_method,sale_created_at,deleted_at,reason,items_json)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (bill["id"],bill["total"],bill["discount"],bill["amount_received"],
+                  bill["transfer_amount"],bill["change_amount"],bill["payment_method"],bill["created_at"],
+                  deleted_at,reason,json.dumps(items,ensure_ascii=False)))
             db.execute(f"DELETE FROM sale_items WHERE sale_id IN ({placeholders})", sale_ids)
             deleted = db.execute(f"DELETE FROM sales WHERE id IN ({placeholders})", sale_ids).rowcount
             remaining_ids = [row[0] for row in db.execute("SELECT id FROM sales ORDER BY id")]
@@ -685,13 +878,15 @@ def remove_storage_data(path):
     return removed
 
 
-def sales_export_frame(db, start, end):
+def sales_export_frame(db, start, end, event_id=None):
     return pd.read_sql_query("""SELECT s.id AS 'เลขที่บิล',s.created_at AS 'วันเวลา',s.payment_method AS 'ช่องทางชำระ',
           s.total AS 'รวมราคาขายทั้งหมด',s.amount_received AS 'เงินสด',s.transfer_amount AS 'ยอดโอน',s.change_amount AS 'เงินทอน',
           si.product_name AS 'สินค้า',si.sku AS 'รหัสสินค้า',si.quantity AS 'จำนวน',si.unit_price AS 'ราคาต่อหน่วย',si.subtotal AS 'รวม',
-          COALESCE(si.unit_cost,p.cost_price) AS 'ต้นทุนต่อหน่วย',NULL AS 'ต้นทุนรวม',NULL AS 'กำไร/ขาดทุน'
+          COALESCE(si.unit_cost,p.cost_price) AS 'ต้นทุนต่อหน่วย',NULL AS 'ต้นทุนรวม',NULL AS 'กำไร/ขาดทุน',
+          CASE WHEN SUM(si.subtotal) OVER (PARTITION BY s.id)=0 THEN 0
+               ELSE s.discount*si.subtotal/SUM(si.subtotal) OVER (PARTITION BY s.id) END AS 'ส่วนลด'
           FROM sales s JOIN sale_items si ON si.sale_id=s.id LEFT JOIN products p ON p.id=si.product_id
-          WHERE date(s.created_at) BETWEEN ? AND ? ORDER BY s.id DESC""", db, params=(start,end))
+          WHERE date(s.created_at) BETWEEN ? AND ? AND (? IS NULL OR s.event_id=?) ORDER BY s.id DESC""", db, params=(start,end,event_id,event_id))
 
 
 def write_sales_workbook(path, df):
@@ -705,12 +900,13 @@ def write_sales_workbook(path, df):
             sheet.freeze_panes = "A2"
             last_detail_row = max(2, len(sheet_df) + 1)
             total_row = last_detail_row + 1
-            sheet.auto_filter.ref = f"A1:O{last_detail_row}"
+            sheet.auto_filter.ref = f"A1:P{last_detail_row}"
             for row in range(2, last_detail_row + 1):
                 sheet.cell(row, 14, f'=IF(M{row}="","",J{row}*M{row})')
-                sheet.cell(row, 15, f'=IF(N{row}="","",L{row}-N{row})')
-            sheet.cell(total_row, 11, "รวมยอดขาย")
-            sheet.cell(total_row, 12, f"=SUM(L2:L{last_detail_row})")
+                sheet.cell(row, 15, f'=IF(N{row}="","",L{row}-N{row}-P{row})')
+            sheet.cell(total_row, 11, "ยอดขายหลังหักส่วนลด")
+            sheet.cell(total_row, 12, f"=SUM(L2:L{last_detail_row})-SUM(P2:P{last_detail_row})")
+            sheet.cell(total_row, 16, f"=SUM(P2:P{last_detail_row})")
             sheet.cell(total_row + 1, 13, "ต้นทุนรวม")
             sheet.cell(total_row + 1, 14, f'=IF(COUNT(M2:M{last_detail_row})<COUNTA(H2:H{last_detail_row}),"กรอกต้นทุนสินค้าให้ครบ",SUM(N2:N{last_detail_row}))')
             sheet.cell(total_row + 2, 13, "กำไร/ขาดทุนขั้นต้น")
@@ -719,7 +915,7 @@ def write_sales_workbook(path, df):
                 for cell in sheet[summary_row]:
                     cell.font = cell.font.copy(bold=True)
             for row in range(2, total_row + 3):
-                for column in range(11, 16):
+                for column in range(11, 17):
                     sheet.cell(row, column).number_format = '#,##0.00;[Red]-#,##0.00'
             for column in sheet.columns:
                 letter = column[0].column_letter
@@ -751,6 +947,53 @@ def export_excel():
         return error("กรุณาปิดไฟล์ Excel รายงานนี้ก่อน ระบบยังไม่ได้อัปเดตหรือส่งออกไฟล์", 409)
     write_sales_workbook(path, df)
     return send_file(path, as_attachment=True, download_name=path.name, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def write_event_workbook(path, df, event_name):
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        sheets = [("รายการทั้งหมด", df)]
+        for method, sheet_name in (("เงินสด", "เงินสด"), ("โอน", "โอน"), ("เงินสดกับโอน", "เงินสด+โอน")):
+            sheets.append((sheet_name, df[df["ช่องทางชำระ"] == method]))
+        for sheet_name, sheet_df in sheets:
+            sheet_df.to_excel(writer, sheet_name=sheet_name, index=False, startrow=1)
+            sheet = writer.sheets[sheet_name]
+            sheet.merge_cells(start_row=1,start_column=1,end_row=1,end_column=16)
+            sheet.cell(1,1,event_name).font = sheet.cell(1,1).font.copy(bold=True,size=14)
+            sheet.freeze_panes = "A3"
+            last_detail_row = max(3, len(sheet_df) + 2)
+            total_row = last_detail_row + 1
+            sheet.auto_filter.ref = f"A2:P{last_detail_row}"
+            for row in range(3,last_detail_row+1):
+                sheet.cell(row,14,f'=IF(M{row}="","",J{row}*M{row})')
+                sheet.cell(row,15,f'=IF(N{row}="","",L{row}-N{row}-P{row})')
+            sheet.cell(total_row,11,"ยอดขายหลังหักส่วนลด")
+            sheet.cell(total_row,12,f"=SUM(L3:L{last_detail_row})-SUM(P3:P{last_detail_row})")
+            sheet.cell(total_row,16,f"=SUM(P3:P{last_detail_row})")
+            sheet.cell(total_row+1,13,"ต้นทุนรวม")
+            sheet.cell(total_row+1,14,f'=IF(COUNT(M3:M{last_detail_row})<COUNTA(H3:H{last_detail_row}),"กรอกต้นทุนสินค้าให้ครบ",SUM(N3:N{last_detail_row}))')
+            sheet.cell(total_row+2,13,"กำไร/ขาดทุนขั้นต้น")
+            sheet.cell(total_row+2,15,f'=IF(COUNT(M3:M{last_detail_row})<COUNTA(H3:H{last_detail_row}),"กรอกต้นทุนสินค้าให้ครบ",L{total_row}-SUM(N3:N{last_detail_row}))')
+            for summary_row in (total_row,total_row+1,total_row+2):
+                for cell in sheet[summary_row]: cell.font=cell.font.copy(bold=True)
+            for row in range(3,total_row+3):
+                for column in range(11,17): sheet.cell(row,column).number_format="#,##0.00;[Red]-#,##0.00"
+            for column in sheet.columns:
+                letter=column[0].column_letter
+                sheet.column_dimensions[letter].width=min(max(max(len(str(cell.value or "")) for cell in column)+2,12),32)
+
+
+@app.get("/api/events/<int:event_id>/export")
+def export_event_excel(event_id):
+    with database() as db:
+        event = db.execute("SELECT name FROM events WHERE id=?", (event_id,)).fetchone()
+        if event is None: return error("ไม่พบอีเวนต์นี้",404)
+        df = sales_export_frame(db,"0001-01-01",date.today().isoformat(),event_id)
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+',"_",event["name"]).strip(" .")[:100] or "event"
+    path = EXPORT_DIR / f"{safe_name}_{event_id}.xlsx"
+    if is_export_file_open(path):
+        return error("กรุณาปิดไฟล์ Excel ของอีเวนต์นี้ก่อน แล้วลองส่งออกอีกครั้ง",409)
+    write_event_workbook(path,df,event["name"])
+    return send_file(path,as_attachment=True,download_name=path.name,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 @app.post("/api/open-exports")
