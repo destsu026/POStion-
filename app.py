@@ -1019,6 +1019,8 @@ def fetch_latest_release():
         "has_update": newer,
         "downloadable": bool(newer and download_url and digest),
         "asset_size": int(asset.get("size", 0)) if asset else 0,
+        "release_name": str(release.get("name") or tag)[:200],
+        "published_at": str(release.get("published_at") or "")[:40],
         "release_url": release.get("html_url", "https://github.com/destsu026/POStion-/releases"),
         "release_notes": str(release.get("body", ""))[:4000],
         "download_url": download_url if newer else "",
