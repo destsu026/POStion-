@@ -21,6 +21,6 @@ The data directory stores `pos.db`, product images, and exported Excel files. Th
 
 ## Packaging
 
-Build on Windows with the repository virtual environment and `POStion.spec`, which includes the templates, static assets, desktop dependencies, spreadsheet libraries, and icon. The release output is `dist\POStation 1.0.0.exe`. Rebuild directly to this path and overwrite that file; do not create or update alternate executable copies such as `POStion 1.0.0.exe` unless the user explicitly asks. Verify the output exists after the build. `AGENTS.md` contains the repository-wide constraints.
+Build on Windows with the repository virtual environment and `POStion.spec`, which includes the templates, static assets, desktop dependencies, spreadsheet libraries, and icon. The current release output is `dist\POStation 0.0.1b.exe`. Rebuild directly to this path and overwrite that file; update this filename and the spec when the release version changes. Verify the output exists after the build. `AGENTS.md` contains the repository-wide constraints.
 
 After a requested build, confirm the EXE exists and report its exact path. Documentation files guide development; they do not change application behavior by themselves.

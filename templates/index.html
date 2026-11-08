@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#f7f8fa"><title>POStion · ระบบขายหน้าร้าน</title>
+  <meta name="theme-color" content="#f7f8fa"><title>POStation v0.0.1b</title>
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
@@ -22,7 +22,7 @@
     </nav>
     <div class="sidebar-spacer"></div>
 
-    <button class="settings-launcher" id="settings-launcher" onclick="navigate('settings')" title="ตั้งค่า"><span>⚙</span><b>ตั้งค่า</b></button><small class="settings-version">Version v0.0.1</small>
+    <button class="settings-launcher" id="settings-launcher" onclick="navigate('settings')" title="ตั้งค่า"><span>⚙</span><b>ตั้งค่า</b></button>
 
   </aside>
   <main class="main-area">
@@ -95,6 +95,7 @@
               <div class="settings-group background-group"><div><h3>ธีมสี</h3><p>เลือกชุดสีสำหรับพื้นหลังและสีเน้นของแอป</p></div><div class="app-theme-choices"><button class="app-theme-choice selected" data-app-theme-choice="lavender"><span class="app-theme-preview lavender-theme"><i></i><i></i><i></i></span><b>ลาเวนเดอร์</b><small>ม่วง · เทาอ่อน</small></button><button class="app-theme-choice" data-app-theme-choice="ocean"><span class="app-theme-preview ocean-theme"><i></i><i></i><i></i></span><b>โอเชียน</b><small>ฟ้า · น้ำเงิน</small></button><button class="app-theme-choice" data-app-theme-choice="mint"><span class="app-theme-preview mint-theme"><i></i><i></i><i></i></span><b>มินต์</b><small>เขียว · มิ้นต์</small></button><button class="app-theme-choice" data-app-theme-choice="warm"><span class="app-theme-preview warm-theme"><i></i><i></i><i></i></span><b>อบอุ่น</b><small>ส้ม · ครีม</small></button></div></div>
               <div class="settings-group font-size-group"><div><h3>ขนาดตัวอักษร</h3><p>ปรับได้ตั้งแต่ 12 ถึง 24 px</p></div><div class="font-size-control"><input type="range" id="font-size-slider" min="12" max="24" step="1" value="16"><output id="font-size-value" for="font-size-slider">16 px</output></div></div>
               <div class="settings-group storage-group"><div><h3>ตำแหน่งจัดเก็บไฟล์</h3><p>กำหนดโฟลเดอร์สำหรับฐานข้อมูล รูปสินค้า และ Excel</p></div><div class="storage-controls"><input id="storage-path" type="text" autocomplete="off" spellcheck="false" aria-label="โฟลเดอร์จัดเก็บไฟล์" placeholder="กำลังโหลดตำแหน่งจัดเก็บ..."><div class="storage-actions"><button class="button button-outline" id="choose-storage-button" type="button">เลือกโฟลเดอร์</button><button class="button button-primary" id="save-storage-button" type="button">ย้ายและบันทึก</button></div><small id="storage-status" aria-live="polite">เมื่อย้ายข้อมูลสำเร็จ ไฟล์ POStion ที่ตำแหน่งเดิมจะถูกลบ</small></div></div>
+              <div class="settings-group update-group"><div><h3>อัปเดตโปรแกรม</h3><p>ตรวจหาแพตช์เมื่อเปิดแอป และเลือกติดตั้งเมื่อพร้อม</p></div><div class="update-controls"><label class="update-auto-option"><input id="auto-update-toggle" type="checkbox"> ตรวจหาอัปเดตอัตโนมัติ</label><div class="update-actions"><button class="button button-outline" id="check-update-button" type="button">ตรวจสอบอัปเดต</button><button class="button button-primary" id="install-update-button" type="button" hidden>ดาวน์โหลดและติดตั้ง</button></div><small id="update-status" aria-live="polite">เวอร์ชันปัจจุบัน · v0.0.1b</small></div></div>
               <div class="settings-savebar"><span class="settings-saved" id="settings-save-status" aria-live="polite">การตั้งค่าที่บันทึกไว้จะถูกใช้เมื่อเปิดโปรแกรมครั้งถัดไป</span><div class="settings-save-actions"><button class="button button-subtle" id="cancel-settings-button" type="button" onclick="cancelAppearanceChanges()" disabled>ยกเลิก</button><button class="button button-primary" id="save-settings-button" type="button" onclick="saveAppearanceSettings()" disabled>บันทึกการตั้งค่า</button></div></div>
             </section>
           </div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import json
 import filecmp
+import hashlib
 import math
 import re
 import shutil
@@ -15,6 +16,9 @@ import threading
 import time
 import uuid
 import webbrowser
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -26,6 +30,9 @@ from flask import Flask, jsonify, render_template, request, send_file
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "POStion"
 STORAGE_CONFIG_PATH = CONFIG_DIR / "storage.json"
+UPDATE_CONFIG_PATH = CONFIG_DIR / "updates.json"
+APP_VERSION = "0.0.1b"
+GITHUB_RELEASE_API = "https://api.github.com/repos/destsu026/POStion-/releases/latest"
 if os.environ.get("POSTION_DATA_DIR"):
     DEFAULT_DATA_DIR = Path(os.environ["POSTION_DATA_DIR"])
 elif getattr(sys, "frozen", False):
@@ -969,6 +976,156 @@ def appearance_settings():
     return jsonify(settings)
 
 
+def load_update_settings():
+    try:
+        saved = json.loads(UPDATE_CONFIG_PATH.read_text(encoding="utf-8"))
+        return {"auto_check": bool(saved.get("auto_check", False))}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"auto_check": False}
+
+
+def version_key(version):
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:[-.]?([a-zA-Z]+)(\d*)?)?", str(version).strip())
+    if not match:
+        raise ValueError("รูปแบบเวอร์ชันไม่ถูกต้อง")
+    major, minor, patch, suffix, suffix_number = match.groups()
+    return (int(major), int(minor), int(patch), 1 if not suffix else 0, (suffix or "").lower(), int(suffix_number or 0))
+
+
+def fetch_latest_release():
+    req = Request(GITHUB_RELEASE_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "POStation-Desktop-Updater"})
+    try:
+        with urlopen(req, timeout=12) as response:
+            release = json.loads(response.read(2_000_000).decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+        raise RuntimeError("เชื่อมต่อ GitHub Releases ไม่สำเร็จ กรุณาตรวจอินเทอร์เน็ตแล้วลองอีกครั้ง") from exc
+    tag = str(release.get("tag_name", "")).strip()
+    try:
+        newer = version_key(tag) > version_key(APP_VERSION)
+    except ValueError as exc:
+        raise RuntimeError("แท็กเวอร์ชันล่าสุดบน GitHub มีรูปแบบไม่ถูกต้อง") from exc
+    release_version = tag[1:] if tag.lower().startswith("v") else tag
+    expected_asset_name = f"POStation {release_version}.exe"
+    asset = next((item for item in release.get("assets", []) if item.get("name") == expected_asset_name), None)
+    digest = asset.get("digest", "") if asset else ""
+    if not isinstance(digest, str) or not digest.startswith("sha256:"):
+        digest = ""
+    download_url = asset.get("browser_download_url", "") if asset else ""
+    if urlparse(download_url).scheme != "https" or urlparse(download_url).hostname != "github.com":
+        download_url = ""
+    return {
+        "current_version": APP_VERSION,
+        "latest_version": tag,
+        "has_update": newer,
+        "downloadable": bool(newer and download_url and digest),
+        "asset_size": int(asset.get("size", 0)) if asset else 0,
+        "release_url": release.get("html_url", "https://github.com/destsu026/POStion-/releases"),
+        "release_notes": str(release.get("body", ""))[:4000],
+        "download_url": download_url if newer else "",
+        "sha256": digest.removeprefix("sha256:") if newer else "",
+    }
+
+
+@app.route("/api/settings/updates", methods=["GET", "POST"])
+def update_settings():
+    if request.method == "GET":
+        return jsonify({**load_update_settings(), "current_version": APP_VERSION})
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body.get("auto_check"), bool):
+        return error("ค่าการตรวจสอบอัปเดตไม่ถูกต้อง")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    settings = {"auto_check": body["auto_check"]}
+    try:
+        temp_path = UPDATE_CONFIG_PATH.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(settings), encoding="utf-8")
+        temp_path.replace(UPDATE_CONFIG_PATH)
+    except OSError:
+        return error("บันทึกการตั้งค่าอัปเดตไม่สำเร็จ")
+    return jsonify(settings)
+
+
+@app.post("/api/updates/check")
+def check_for_updates():
+    try:
+        return jsonify(fetch_latest_release())
+    except RuntimeError as exc:
+        return error(str(exc), 503)
+
+
+@app.post("/api/updates/install")
+def install_update():
+    if not getattr(sys, "frozen", False) or sys.platform != "win32":
+        return error("ติดตั้งอัปเดตได้จากไฟล์ EXE บน Windows เท่านั้น", 400)
+    try:
+        release = fetch_latest_release()
+    except RuntimeError as exc:
+        return error(str(exc), 503)
+    if not release["has_update"]:
+        return error("โปรแกรมเป็นเวอร์ชันล่าสุดแล้ว", 409)
+    if not release["downloadable"]:
+        return error("ไฟล์อัปเดตยังไม่พร้อม หรือไม่มีค่า SHA-256 สำหรับตรวจสอบไฟล์", 409)
+    if release["asset_size"] <= 0 or release["asset_size"] > 300 * 1024 * 1024:
+        return error("ขนาดไฟล์อัปเดตไม่ถูกต้อง")
+    parsed = urlparse(release["download_url"])
+    if parsed.hostname != "github.com":
+        return error("แหล่งดาวน์โหลดอัปเดตไม่ถูกต้อง")
+    update_dir = CONFIG_DIR / "updates"
+    update_dir.mkdir(parents=True, exist_ok=True)
+    staged = update_dir / "POStation-update.exe"
+    request_update = Request(release["download_url"], headers={"User-Agent": "POStation-Desktop-Updater", "Accept": "application/octet-stream"})
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with urlopen(request_update, timeout=60) as response, staged.open("wb") as output:
+            while chunk := response.read(1024 * 1024):
+                total += len(chunk)
+                if total > 300 * 1024 * 1024:
+                    raise RuntimeError("ไฟล์อัปเดตมีขนาดใหญ่เกินกำหนด")
+                digest.update(chunk)
+                output.write(chunk)
+        if total != release["asset_size"] or digest.hexdigest().lower() != release["sha256"].lower():
+            staged.unlink(missing_ok=True)
+            return error("ตรวจสอบไฟล์อัปเดตไม่ผ่าน ไฟล์อาจไม่สมบูรณ์หรือถูกเปลี่ยนแปลง", 400)
+    except (HTTPError, URLError, TimeoutError, OSError, RuntimeError) as exc:
+        staged.unlink(missing_ok=True)
+        return error(str(exc) if isinstance(exc, RuntimeError) else "ดาวน์โหลดไฟล์อัปเดตไม่สำเร็จ กรุณาลองอีกครั้ง", 502)
+
+    target = Path(sys.executable).resolve()
+    script = update_dir / "apply-update.ps1"
+    script.write_text("""param([int]$AppPid,[string]$Target,[string]$Staged)
+$ErrorActionPreference = 'Stop'
+Wait-Process -Id $AppPid
+$Backup = "$Target.update-backup"
+try {
+  $LastError = $null
+  for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
+    try {
+      Copy-Item -LiteralPath $Target -Destination $Backup -Force
+      Move-Item -LiteralPath $Staged -Destination $Target -Force
+      $LastError = $null
+      break
+    } catch {
+      $LastError = $_
+      Start-Sleep -Milliseconds 500
+    }
+  }
+  if ($LastError) { throw $LastError }
+} catch {
+  if (Test-Path -LiteralPath $Backup) { Copy-Item -LiteralPath $Backup -Destination $Target -Force }
+  throw
+}
+Start-Process -FilePath $Target
+Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
+""", encoding="utf-8")
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(script), "-AppPid", str(os.getpid()), "-Target", str(target), "-Staged", str(staged)], creationflags=flags, close_fds=True)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        return error("เริ่มตัวติดตั้งอัปเดตไม่สำเร็จ กรุณาลองเปิดโปรแกรมด้วยสิทธิ์ผู้ใช้เดิม", 500)
+    return jsonify({"ok": True, "version": release["latest_version"]})
+
+
 @app.route("/api/settings/product-view", methods=["GET", "POST"])
 def product_view_settings():
     if request.method == "GET":
@@ -1307,6 +1464,16 @@ class DesktopAPI:
         except (ImportError, IndexError, AttributeError, RuntimeError):
             return ""
 
+    def quit_app(self):
+        try:
+            import webview
+            if webview.windows:
+                webview.windows[0].destroy()
+                return True
+        except (ImportError, IndexError, AttributeError, RuntimeError):
+            pass
+        return False
+
 
 def main():
     init_db()
@@ -1319,7 +1486,7 @@ def main():
         except OSError: time.sleep(.1)
     try:
         import webview
-        webview.create_window("POStation-ระบบขายหน้าร้าน", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa", js_api=DesktopAPI())
+        webview.create_window("POStation v0.0.1b", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa", js_api=DesktopAPI())
         webview.start()
     except ImportError:
         webbrowser.open(url)
