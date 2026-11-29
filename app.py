@@ -31,7 +31,8 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "POStion"
 STORAGE_CONFIG_PATH = CONFIG_DIR / "storage.json"
 UPDATE_CONFIG_PATH = CONFIG_DIR / "updates.json"
-APP_VERSION = "0.0.1b"
+PRODUCT_IMAGE_PICKER_CONFIG_PATH = CONFIG_DIR / "product-image-picker.json"
+APP_VERSION = "0.0.1d"
 GITHUB_RELEASE_API = "https://api.github.com/repos/destsu026/POStion-/releases/latest"
 if os.environ.get("POSTION_DATA_DIR"):
     DEFAULT_DATA_DIR = Path(os.environ["POSTION_DATA_DIR"])
@@ -70,6 +71,8 @@ app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
 ALLOWED_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 DEFAULT_APPEARANCE = {"mode": "light", "color_theme": "lavender", "font_size": 16}
+SELECTED_IMAGE_PATHS = {}
+SELECTED_IMAGE_PATHS_LOCK = threading.Lock()
 
 
 def connect():
@@ -369,6 +372,15 @@ def delete_catalog_list_items(kind):
 @app.get("/product-images/<path:filename>")
 def product_image(filename):
     return send_file(IMAGE_DIR / secure_filename(filename))
+
+
+@app.get("/api/selected-product-image/<token>")
+def selected_product_image(token):
+    with SELECTED_IMAGE_PATHS_LOCK:
+        path = SELECTED_IMAGE_PATHS.get(token)
+    if not path or not path.is_file() or path.suffix.lower().lstrip(".") not in ALLOWED_IMAGE_EXTENSIONS:
+        return error("ไม่พบไฟล์ภาพที่เลือก", 404)
+    return send_file(path, mimetype={"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}[path.suffix.lower().lstrip(".")], conditional=False, max_age=0)
 
 
 @app.post("/api/products")
@@ -1013,11 +1025,22 @@ def fetch_latest_release():
     download_url = asset.get("browser_download_url", "") if asset else ""
     if urlparse(download_url).scheme != "https" or urlparse(download_url).hostname != "github.com":
         download_url = ""
+    if not newer:
+        install_issue = ""
+    elif not asset:
+        install_issue = f"GitHub Release นี้ไม่มีไฟล์ {expected_asset_name} กรุณาแนบไฟล์ build นี้เป็น Release asset ก่อน"
+    elif not download_url:
+        install_issue = "ไม่พบลิงก์ดาวน์โหลด HTTPS ที่ถูกต้องสำหรับไฟล์ใน GitHub Release"
+    elif not digest:
+        install_issue = "GitHub Release ไม่มีค่า SHA-256 สำหรับตรวจสอบไฟล์ จึงยังติดตั้งอัตโนมัติไม่ได้"
+    else:
+        install_issue = ""
     return {
         "current_version": APP_VERSION,
         "latest_version": tag,
         "has_update": newer,
         "downloadable": bool(newer and download_url and digest),
+        "install_issue": install_issue,
         "asset_size": int(asset.get("size", 0)) if asset else 0,
         "release_name": str(release.get("name") or tag)[:200],
         "published_at": str(release.get("published_at") or "")[:40],
@@ -1065,7 +1088,7 @@ def install_update():
     if not release["has_update"]:
         return error("โปรแกรมเป็นเวอร์ชันล่าสุดแล้ว", 409)
     if not release["downloadable"]:
-        return error("ไฟล์อัปเดตยังไม่พร้อม หรือไม่มีค่า SHA-256 สำหรับตรวจสอบไฟล์", 409)
+        return error(release.get("install_issue") or "ไฟล์อัปเดตยังไม่พร้อม หรือไม่มีค่า SHA-256 สำหรับตรวจสอบไฟล์", 409)
     if release["asset_size"] <= 0 or release["asset_size"] > 300 * 1024 * 1024:
         return error("ขนาดไฟล์อัปเดตไม่ถูกต้อง")
     parsed = urlparse(release["download_url"])
@@ -1458,6 +1481,51 @@ def free_port():
 
 
 class DesktopAPI:
+    def choose_product_image(self):
+        try:
+            import webview
+
+            pictures_dir = Path.home() / "Pictures"
+            directory = pictures_dir if pictures_dir.is_dir() else Path.home()
+            try:
+                saved = json.loads(PRODUCT_IMAGE_PICKER_CONFIG_PATH.read_text(encoding="utf-8"))
+                previous = Path(saved.get("directory", "")).expanduser()
+                if previous.is_dir():
+                    directory = previous
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+
+            selected = webview.windows[0].create_file_dialog(
+                webview.FileDialog.OPEN,
+                directory=str(directory),
+                file_types=("Image files (*.jpg;*.jpeg;*.png;*.webp)",),
+            )
+            if not selected:
+                return None
+
+            image_path = Path(selected[0]).resolve()
+            extension = image_path.suffix.lower().lstrip(".")
+            if extension not in ALLOWED_IMAGE_EXTENSIONS or not image_path.is_file():
+                raise ValueError("กรุณาเลือกไฟล์ JPG, PNG หรือ WebP")
+
+            try:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                PRODUCT_IMAGE_PICKER_CONFIG_PATH.write_text(
+                    json.dumps({"directory": str(image_path.parent)}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+            token = uuid.uuid4().hex
+            with SELECTED_IMAGE_PATHS_LOCK:
+                SELECTED_IMAGE_PATHS[token] = image_path
+                while len(SELECTED_IMAGE_PATHS) > 16:
+                    SELECTED_IMAGE_PATHS.pop(next(iter(SELECTED_IMAGE_PATHS)))
+            return {"url": f"/api/selected-product-image/{token}", "name": image_path.name}
+        except (ImportError, IndexError, AttributeError, RuntimeError):
+            return None
+
     def choose_storage_directory(self):
         try:
             import webview
@@ -1488,7 +1556,7 @@ def main():
         except OSError: time.sleep(.1)
     try:
         import webview
-        webview.create_window("POStation v0.0.1b", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa", js_api=DesktopAPI())
+        webview.create_window("POStation v0.0.1d", url, width=1440, height=920, min_size=(1080, 700), background_color="#f7f8fa", js_api=DesktopAPI())
         webview.start()
     except ImportError:
         webbrowser.open(url)
